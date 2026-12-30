@@ -8,31 +8,29 @@ slug: backend-for-frontend
 # [FEE-1905] Backend-for-Frontend（BFF）與 API 邊界
 
 :::info
-Backend-for-Frontend（BFF）是一種 API 邊界模式：每種用戶端（網頁、iOS、Android）各配一個小型伺服器端服務，由最清楚該用戶端需求的團隊擁有，負責聚合下游服務、把回應調整成畫面要的形狀。模式起點在 SoundCloud：官方應用與第三方開發者共用單一公開 API，每個新端點都要先確認它不偏向特定應用，協調成本拖慢所有用戶端團隊，於是他們為不同前端建不同後端，BFF 一詞由 web 技術主管 Nick Fisher 命名。到 2021 年，SoundCloud 運作數十個 BFF，合計每小時處理數億請求。「組裝與轉換邏輯放在哪、由誰擁有」這個問題，其他團隊給出不同答案：美團把 GraphQL 下沉到後端 BFF 之下，網易雲音樂讓大前端（網頁與原生用戶端開發的統稱）自助產出資料介面，閒魚讓用戶端工程師直接寫 FaaS（Functions as a Service，程式碼以單一函式為單位部署與運行的伺服器端模式）。Sam Newman 提供採用判準：只有單一 web UI 且聚合需求不顯著時，不需要 BFF。SoundCloud 同時記錄了失敗模式：功能整合邏輯在各 BFF 之間重複且實作分歧，用戶端開發者完全自治是幻覺。模式的代價（多一跳延遲、多一個服務的維運負擔、跨 BFF 重複、攻擊面擴大）與業界採用現況（meta-framework 與 GraphQL 對此模式的吸收與替代）各有專節。
+SoundCloud 的官方應用與第三方用戶端曾經共用同一套公開 API。每新增一個端點，團隊都要多花工夫確認它夠通用、所有用戶端都能用；這樣做出來的端點粒度很細，用戶端連渲染簡單的畫面都要發出大量 HTTP 請求。團隊的解法是為不同的前端建立不同的後端，web 技術主管 Nick Fisher 把這個設計命名為 BFF。到 2021 年，SoundCloud 運作數十個 BFF，合計每小時處理數億請求，官方回顧同時記錄了效益與問題。美團、網易雲音樂、閒魚另外公開了三種變體。本文要回答的實務問題是：用戶端與服務之間負責組裝和轉換資料的那一層，由誰擁有、在哪裡執行？模式的代價與業界採用現況各有專節，後者包含兩個從 BFF 轉向 GraphQL federation 的具名案例。
 :::
 
-## Context
+## 背景
 
-2013 年前後，SoundCloud 的官方應用與第三方開發者共用同一套公開 API。當時任職於 SoundCloud 的 Phil Calçado 事後回顧這筆成本：每新增一個端點，團隊都要花大量時間確認它沒有為特定應用過度特化、所有用戶端都能輕鬆使用。這條「對誰都要通用」的約束把 API 推向細粒度端點，而細粒度端點迫使用戶端對多個端點發出大量 HTTP 請求，連最簡單的畫面都要多次往返才能渲染。SoundCloud 的解法是為不同的前端建立不同的後端，讓打造用戶端的團隊擁有自己的 API，把跨團隊協調從開發路徑上拿掉。BFF 這個名字由當時的 web 技術主管 Nick Fisher 提出。
+這個模式源自 SoundCloud 對單一公開 API 的反省，官方說法是始於 2013 年。Phil Calçado 在 2015 年的文章記錄了先前的困擾：每次新增東西，團隊都要花很多時間確認端點沒有為某個應用過度特化；這樣做出來的細粒度端點，讓最簡單的畫面也需要大量 HTTP 請求。最初的構想是為不同的前端建立不同的後端，由打造用戶端的團隊擁有自己的 API，不必與其他團隊協調就能推進。SoundCloud 2021 年的官方回顧記錄了這個模式擴大規模後的樣子，也寫下它在哪些地方造成麻煩。
 
-同樣的痛出現在規模更大的組織。美團的商品展示場景持續增加，API 數量呈爆炸趨勢，能支撐的業務量只隨投入人力線性成長，沒有槓桿；核心功能的內部邏輯充斥過程式的 if-else，系統複雜度居高不下。網易雲音樂的問題出在組裝層的歸屬：後端工程師除了寫微服務的業務邏輯，還要替前端頁面調度各領域的微服務、組裝與轉換資料；前端頁面改一個欄位，就要等平台後端與業務後端評估、排時程；而這些面向特定頁面的 API，因為 UI 多變，又難以複用。
+2019 年 12 月到 2022 年 12 月之間，三個大型中國團隊各自公開了變體。美團選擇由後端擁有的 BFF，並把 GraphQL 移到其中較低的一層。網易雲音樂讓前端工程師透過低程式碼（low-code）的 GraphQL 平台自行產出資料介面。閒魚讓用戶端工程師直接用 FaaS（Functions as a Service，伺服器端程式碼以單一函式為單位，部署並執行在代管平台上）撰寫伺服器端這一層。本文決策表的採用判準，則來自 Sam Newman 的模式文章。
 
-把這些案例並排，模式要處理的問題就浮現了：為畫面組裝與轉換資料的那一層程式碼，放在哪裡、由誰擁有。留在通用 API 裡，會複製 SoundCloud 的協調成本與請求數量；留在後端團隊手上，會複製網易雲音樂的排時程等待。BFF 模式把這層邏輯獨立成服務，交給貼近畫面的團隊。至於交給哪個團隊、用什麼介面技術，四個具名系統給出四種變體。
+## 視覺對比
 
-## Visual
+這個模式的核心在於組裝與轉換資料的那一層放在哪裡、由哪個團隊撰寫。四個具名系統的答案各不相同：
 
-| 系統 | 變體 | 組裝層由誰擁有 | 介面技術 | 公開的結果與代價 |
-|---|---|---|---|---|
-| SoundCloud | 每種體驗一個 BFF | 各用戶端團隊 | 細粒度 HTTP 端點，回應形狀依端分化 | 2021 年運作數十個 BFF，合計每小時數億請求；功能整合邏輯跨 BFF 重複、實作分歧 |
-| 美團 | 後端 BFF，GraphQL 下沉為執行引擎 | 後端工程師 | metadata 驅動，開發者不直接接觸 GraphQL 概念 | 展示邏輯複用超過 50%，研發效率提升 1 倍以上 |
-| 網易雲音樂 | 大前端自助組裝 | 大前端（網頁與原生用戶端開發的統稱）工程師 | GraphQL 加低程式碼（low-code）平台 | 約半年內大前端自主產出 160 多個資料介面；原生用戶端工程師有學習成本 |
-| 閒魚 | 用戶端工程師寫 FaaS | 用戶端工程師 | Dart 統一 Android、iOS、FaaS 三端 | 宣稱在 Flutter 雙端一體之上再提升 30% 整體研發效率 |
+| 系統 | 由誰撰寫這一層 | 採用的形式 | 文件記載的動機 | 文件記載的代價 |
+| --- | --- | --- | --- | --- |
+| SoundCloud | 各團隊提交變更，由 Core team 審查並批准（2021 年的做法） | 數十個 BFF，各自支撐一套專用 API，例如 Android 與 iOS 共用的 Mobile API | 單一公開 API 讓端點過於通用，用戶端請求數量倍增 | 功能整合邏輯可能在各 BFF 之間重複，實作彼此分歧 |
+| 美團 | 後端工程師 | 由 metadata（描述邏輯單元之間關係的結構化設定）驅動的後端 BFF，GraphQL 位於較低層 | API 隨展示場景暴增，支撐能力只隨人力線性成長 | 原生 GraphQL 的概念帶來與業務無關的學習成本，因此加一層執行引擎把它們藏起來 |
+| 網易雲音樂 | 大前端（網頁與原生用戶端開發的統稱）工程師自助完成 | 低程式碼的 GraphQL 資料組裝平台 | 改一個頁面欄位就要伺服器端評估與排程 | GraphQL 不在前端工程師原有的知識範圍內，上手有一定學習成本；團隊用低程式碼編輯器來降低 |
+| 閒魚 | 用戶端工程師 | 用 Dart 寫的 FaaS 函式，與 Android、iOS 程式碼使用同一種語言 | 各角色之間大量協同，拖低整體研發效率 | FaaS 除錯只能依靠平台日誌，問題定位、壓測等維運工作也跟著轉移 |
 
-四個變體回答同一個問題：組裝層的所有權要往用戶端方向推多遠。SoundCloud 推到用戶端團隊，美團停在後端，網易雲音樂用平台讓大前端自助，閒魚直接讓用戶端工程師寫伺服器端函式。表中沒有「維持單一通用 API、不建 BFF」這一列，該選項的適用條件在 Decision Map。
+## 範例
 
-## Example
-
-SoundCloud 在 2021 年的回顧記錄了各端回應形狀的實際分化：行動用戶端偏好大回應、內嵌大量實體，以減少請求次數；web 前端偏好細粒度回應，之後按畫面需要動態補抓。下面兩段程式碼是為了說明機制而虛構的，但兩個端點的形狀差異直接對應 SoundCloud 記錄的偏好：同一個曲目頁，mobile BFF 一次回傳曲目、使用者與留言，web BFF 只回傳曲目本體，外加後續抓取用的 URL。
+SoundCloud 的回顧具體說明了為什麼一套共用 API 無法同時服務兩種主要用戶端：行動用戶端偏好內嵌大量實體的大回應，以減少請求次數；web 前端偏好細粒度回應，再動態補上其他資料。分開的 BFF 就是把這個差異寫進程式碼。下面的程式碼是為了說明機制而虛構的，並非 SoundCloud 的程式碼；兩個 BFF 呼叫相同的下游服務，再各自調整成自己用戶端要的回應形狀。
 
 ```js
 // mobile-bff/routes/track-page.js
@@ -60,9 +58,9 @@ app.get('/track-page/:id', async (req, res) => {
 });
 ```
 
-兩個端點回傳的酬載如下：
+同一條路由在兩個 BFF 上產生不同的酬載：
 
-```json
+```jsonc
 // GET mobile-bff/track-page/91 -> one round trip, everything embedded
 { "track": { "id": 91, "title": "…", "streamUrl": "…", "userId": 7 },
   "user": { "id": 7, "name": "…", "avatarUrl": "…" },
@@ -74,78 +72,93 @@ app.get('/track-page/:id', async (req, res) => {
   "commentsUrl": "/tracks/91/comments" }
 ```
 
-兩個路由分屬兩個 BFF，各由對應的用戶端團隊擁有。行動團隊想在回應裡多嵌一個實體，改自己的 BFF 就完成，不需要與 web 團隊或平台團隊協調。這就是 Calçado 描述的模式核心：讓打造用戶端的團隊擁有自己的 API。
+如果打造用戶端的團隊也擁有自己的 BFF，改變任一種回應形狀都只需要一個團隊決定，這正是此模式當初要消除的協調成本。不過，有了 BFF 並不會自動得到這種所有權：到 2021 年，SoundCloud 的 BFF 採用 inner source 模式，各團隊提交的變更要由 Core team 審查並批准。
 
-## Best Practices
+## 最佳實踐
 
-- **一種體驗一個 BFF。**Newman 的原則是 one experience, one BFF：iOS 與 Android 的體驗非常相近時，兩端共用一個 BFF 就足夠；兩者分歧大時，分開的 BFF 比較合理。判準是體驗的相近程度，按平台數量硬拆會多建服務。
-- **跨 BFF 的重複先容忍，第三次再抽取。**每個介面各配一個 BFF，BFF 之間會累積大量重複，這是 Newman 點名的隱憂。他的處置規則：同一邏輯要實作第三次時，才抽成共享程式庫或新的下游服務。SoundCloud 的運作記錄顯示重複邏輯放著不管的樣子：整合邏輯重複多次、實作彼此分歧。
-- **介面技術的概念成本，用平台吸收，別轉嫁給業務開發者。**美團起初讓開發者直接使用 GraphQL，發現它的概念對沒接觸過的工程師有學習與理解成本，而這些概念和業務領域沒有關係；後來把 GraphQL 下沉到 BFF 之下，改以 metadata（描述展示邏輯的結構化設定）驅動。新研發模式落地後，展示邏輯複用超過 50%，效率提升 1 倍以上。
-- **讓組裝層的變更不必等別的團隊排時程。**網易雲音樂把資料組裝工作交給大前端自助完成，與後端在組裝層解耦；上線約半年，大前端自主產出 160 多個資料介面。他們同時承認代價：對原生用戶端工程師，GraphQL 是一門全新的語言，學習成本要算進導入計畫。
-- **先評估組織付不付得起選定的變體。**美團否決前端 BFF（由前端工程師寫 Node 層）的理由是它需要大量前端人力和完善的前端基礎設施，實施成本高昂，因此選了後端 BFF。閒魚能讓用戶端工程師直接寫 FaaS 層，前提是 Flutter 已把 Android 與 iOS 統一成 Dart，三端同語言之後，用戶端工程師才寫得動伺服器端函式。
+- **必須（MUST）** 先決定由誰負責這一層，再選變體。美團否決由前端擁有的 BFF，因為它需要大量前端人力與完善的前端基礎設施，最後選了後端 BFF；閒魚的用戶端工程師能寫 FaaS 層，是因為 Android、iOS、FaaS 都使用 Dart。
+- **必須（MUST）** 依體驗決定 BFF 的數量。Newman 引用的準則是「一種體驗一個 BFF」：iOS 與 Android 的體驗非常相近時，共用一個 BFF 比較說得過去；兩者差異很大時，分開比較合理。
+- **禁止（MUST NOT）** 向用戶端團隊承諾完全自治。SoundCloud 自己的回顧稱這個想法是幻覺：BFF 位於兩個世界的交會處，需要前後端工程師密切合作。
+- **應該（SHOULD）** 在只有 web UI 的應用上略過這個模式，除非伺服器端需要大量聚合。這是 Newman 為這種情況劃出的界線。
+- **應該（SHOULD）** 在下游服務數量多的時候把 BFF 納入規劃。Newman 認為此時 BFF 可能不可或缺，因為聚合多個下游呼叫的需求會大幅增加。
+- **應該（SHOULD）** 容忍 BFF 之間的重複邏輯，等到要實作第三次時，再抽成共享程式庫或新的下游服務。這是 Newman 的經驗法則。
+- **可以（MAY）** 把 GraphQL 藏在 BFF 自己的開發模式後面，不必讓每位開發者都接觸它的概念。美團用一層執行引擎做到這件事，並回報整套新架構讓展示邏輯複用超過 50%、效率提升 1 倍以上。
+- **可以（MAY）** 把 BFF 做成低程式碼的自助平台。網易雲音樂的大前端在約半年內用自家平台產出 160 多個資料介面。團隊選擇 GraphQL，沒有採用 NodeJS 加 FaaS，原因之一是 NodeJS 對原生用戶端工程師是一門全新的語言，GraphQL 則只需要學會它的查詢語法。
 
 ## 邊界：BFF 還是 API Gateway？
 
-Newman 的模式文本以 general-purpose API backend（通用 API 後端）作為 BFF 的對照物，並記錄這一層的病灶：它承接多重責任，工作量大到需要成立專職團隊來維護；前端團隊要改動，得跨團隊對接；這一層最終成為不聚焦任何業務領域的 middleware。
+Newman 拿來對照 BFF 的是通用 API 後端（general-purpose API backend），他的頁面目錄也把它稱為「The General-Purpose API Gateway」。他記錄了這一層的毛病：它承擔多重責任，工作量大到需要成立專職團隊；前端團隊要改東西，就得和另一個團隊交涉；這一層最後變成不聚焦任何業務領域的 middleware。
 
-區分 BFF 與這一層的判別測試有兩條。範圍：一個 BFF 只服務一種用戶體驗，與該體驗緊耦合。所有權：BFF 通常由打造該 UI 的同一團隊維護。通用網關兩條都不滿足：它服務所有端，由獨立於各端的團隊擁有；無論做了多少聚合，它仍是 Newman 對照的通用 API 後端。附帶說明：Newman 的頁面全文未出現 API gateway 一詞，通用 API 後端是他的對照案例，上述兩條測試是把這套判別套用到你手上網關的方法。
+他的描述可以整理成兩條判別標準。範圍：一個 BFF 只服務一種使用者體驗，並與它緊密耦合。所有權：BFF 通常由打造該介面的同一個團隊維護。如果一個 gateway 服務所有用戶端，又屬於另一個團隊，那麼不管它做了多少聚合，兩條都不符合。
+
+SoundCloud 的界線畫得不一樣。它的回顧把這個模式描述成多個專用的 API gateway，每種裝置或介面類型各一個；它的 BFF 也負責限流、身分驗證、標頭清理、快取控制等 gateway 職責。所以光看「gateway」這個名稱無法判斷，要看這一層服務幾種體驗、變更由誰批准。
 
 ## 代價
 
-前面各節展開的是效益，這一節集中列出模式的四項成本，每項都有具名出處。
+前面各節談的是效益，這一節集中說明成本。四項成本都有具名出處。
 
-- **多一個網路跳點的延遲。**微軟 Azure 架構中心把延遲列進此模式的考量清單：用戶端請求由直連服務改為多經一個 BFF，多出的網路跳點可能增加延遲。Newman 補充環境背景：BFF 常用於微服務環境，這種環境本來就因為網路呼叫數量多而對延遲敏感。
-- **多一個服務的完整生命週期。**同一份微軟文件寫明：每多維護與部署一個服務，維運負擔就增加，因為每個服務都有自己的生命週期、部署與維護需求、安全需求。Newman 給出自己的重新考慮條件：部署額外服務的成本高時，他會重新評估要不要採用此模式。
-- **跨 BFF 重複。**SoundCloud 的實錄（見 Failure Modes）在微軟文件中被一般化成模式本身的屬性：程式碼重複是此模式的可能結果，要拿它和更貼合各端的體驗做權衡。Marmelab 的 Zaninotto 同樣把跨 BFF 的邏輯重複列為風險。
-- **攻擊面與組織成本。**Zaninotto 指出每多一個 BFF，系統整體的攻擊面（暴露給攻擊者的入口總和）就再擴大一圈；他並點名額外負擔不划算的情境：單一前端的應用、以 CRUD（建立、讀取、更新、刪除）為主的應用、小團隊。組織成本在美團的選型紀錄裡最具體：前端 BFF 需要大量前端人力與完善的前端基礎設施，等於前端團隊要自己維運一層伺服器，美團因此否決這個變體、改選後端 BFF。
+- **多一個網路跳點的延遲**：微軟 Azure 架構中心把延遲列入這個模式的考量：用戶端不再直接連到服務，新增的服務會多出一個網路跳點。Newman 補充了環境背景：BFF 常用在微服務環境，這種環境的網路呼叫本來就多，對延遲非常敏感。
+- **多一個服務的完整生命週期**：同一份微軟文件指出，維護與部署更多服務會增加維運負擔，因為每個服務都有自己的生命週期、部署與維護需求、安全需求。Newman 也說明了自己會重新考慮的條件：部署額外服務的成本很高時。
+- **跨 BFF 重複**：SoundCloud 記錄了實際發生的情形（見「失敗模式」）；微軟則指出，程式碼重複是這個模式很可能出現的結果，要和更貼合各用戶端的體驗一起權衡。Marmelab 的 François Zaninotto 同樣列出跨 BFF 重複的風險。
+- **攻擊面與組織成本**：Zaninotto 指出，每多一個 BFF，系統整體的攻擊面就更大；他也點名額外負擔不划算的情況：單一前端的應用、簡單的 CRUD 應用、小團隊。組織成本在美團的選型紀錄裡很具體：由前端擁有的 BFF 需要大量前端人力與完善的前端基礎設施，因此美團否決這個變體，改選後端 BFF。
 
-## Decision Map
+## 決策表
 
-| 你的情況 | 建議 | 代價與限制 |
-|---|---|---|
-| 只有單一 web UI，聚合需求不顯著 | 不建 BFF。Newman 的判準：這種情況只有在聚合需求顯著時，BFF 才有意義 | 組裝邏輯留在現有伺服器端；省下一個要部署維運的服務 |
-| 下游微服務數量多，每個畫面都要聚合多次呼叫 | 建 BFF。Newman 的判斷：下游服務少時 BFF 有用，服務多時 BFF 從有用變成必要 | 多一個要部署、維護、監控的服務 |
-| 多種用戶端，回應形狀明顯分化 | 每種體驗一個 BFF（SoundCloud 的做法）；體驗相近的端共用一個（Newman） | 功能整合邏輯會跨 BFF 重複，需要第三次抽取的紀律 |
-| 想把組裝層交給前端，但前端人力吃緊、缺前端基礎設施 | 後端 BFF（美團的選擇，它否決前端 BFF 正是因為實施成本高昂） | 組裝層仍由後端擁有，前端改欄位仍要協調；美團另建 metadata 平台壓低這項成本 |
-| 前端人力充足，願意投資自助平台 | 大前端自助 GraphQL（網易雲音樂的做法） | 平台要投入建設與維護；原生用戶端工程師要學 GraphQL |
-| 已用 Flutter 統一雙端，基礎設施支援 FaaS | 用戶端工程師直接寫 FaaS 層（閒魚的做法） | 只在三端同為 Dart 的前提下成立；30% 效率提升是閒魚單方宣稱的數字 |
-| 已用 Next.js、Remix 等自帶伺服器端路由的 meta-framework | 用框架內建的路由層當 BFF 宿主，不另立服務；兩家官方文件都以 BFF 定位這層能力 | Next.js 明言其後端能力是 API 層、無法完整替代後端；Remix 定位自己既可作為 fullstack 應用，也可純當既有後端前面的 BFF |
-| 已用 GraphQL 且前端擁有專屬 resolver | 重新評估獨立 BFF：微軟的模式文件明言此時 BFF 服務可能不再增加價值 | Netflix 用 GraphQL federation 維持單一 API 門面，代價是圖大到沒有任何一個人理解全貌 |
+每一列都對應到具名的來源。第一列是完全不建 BFF 的選項。
 
-## Failure Modes
+| 你的情況 | 建議 | 代價與限制 | 依據 |
+| --- | --- | --- | --- |
+| 只有 web 應用，聚合需求不大 | 不建 BFF | 組裝邏輯留在現有的伺服器；少一個要部署和維運的服務 | Newman 的採用界線 |
+| 每個畫面背後都有許多下游微服務 | 建 BFF；聚合需求可能讓它不可或缺 | 要部署、維護、監控的服務變多 | Newman；SoundCloud 運作數十個 BFF，每小時處理數億請求 |
+| iOS 與 Android 的體驗幾乎相同 | 共用一個行動 BFF | 只在體驗維持相近時成立；差異變大就該分開 | Newman；SoundCloud 的 Mobile API 同時服務兩個平台 |
+| 各用戶端要的回應形狀明顯不同 | 每種體驗各一個 BFF | 功能整合邏輯可能跨 BFF 重複，需要遵守「第三次才抽取」的紀律 | SoundCloud：行動端要內嵌實體，web 要細粒度回應 |
+| 展示場景不斷增加，人力以後端為主，前端基礎設施不成熟 | 由後端擁有的 BFF；可考慮在原生 GraphQL 之上加一層 metadata 驅動的架構 | 組裝層仍由後端工程師負責，metadata 這一層也要自己建 | 美團 |
+| 前端改頁面欄位時，總要等伺服器端排程 | 為大前端建立自助的 GraphQL BFF 平台 | 平台要投入資源建設，GraphQL 仍有一定學習成本 | 網易雲音樂 |
+| 用戶端工程師能負責伺服器端程式碼，組織也有 FaaS 平台 | 由用戶端工程師撰寫 FaaS 層，各端統一語言 | 除錯與維運工作會轉移到 FaaS 層；30% 效率提升是閒魚自己的說法 | 閒魚，宣稱在 Flutter 雙端統一之上再提升 30% 效率 |
+| 已使用有伺服器端路由的 meta-framework（Next.js，或 React Router 的 framework mode） | 把 BFF 放在框架的路由層，不另外部署服務 | Next.js 說明其後端能力無法完整取代後端 | Next.js 指南；Remix v2 的 BFF 指南（其直接後繼者是 React Router v7） |
+| 已使用 GraphQL，且有前端專屬的 resolver | 重新評估是否需要獨立的 BFF；微軟的指引說此時它可能不會增加價值 | Federation 需要團隊維護 gateway 與 registry，還要有開發者工具與 schema 治理 | 微軟的模式指引；Netflix 的 federation 演講 |
+| BFF 數量多，重複定義領域模型，又跟不上領域服務的變化 | 考慮轉向聯邦化的圖（federated graph） | 領域邊界、共用型別、限流會成為新的問題 | Toast |
 
-- **功能整合邏輯跨 BFF 重複且分歧。**SoundCloud 在回顧的「The Bad」一節記錄：跨功能的整合邏輯最後落在各 BFF 內部，重複多次，而且實作彼此分歧、不一致。對策是 Newman 的抽取規則：容忍前兩次重複，第三次實作時抽成共享程式庫或下沉為新的下游服務。抽取太早會重建 BFF 要消除的跨團隊協調，太晚則放任實作分歧。
-- **把 BFF 當成完全自治的承諾。**同一篇回顧的「The Ugly」一節下了結論：BFF 位於用戶端與後端兩個世界的交會處，「用戶端開發者完全自治」是幻覺。BFF 減少協調，無法消除協調；以「從此不必和後端打交道」為前提規劃團隊分工，會在整合階段付出代價。
-- **低估介面技術的學習成本。**兩個 GraphQL 案例都付過這筆錢：美團發現 GraphQL 的概念學習成本與業務無關，最後把 GraphQL 藏到 metadata 層之下；網易雲音樂明說 GraphQL 對原生用戶端工程師是全新語言。挑選 BFF 的介面技術時，先確認學習成本由誰承擔、能否由平台吸收。
+## 失敗模式
+
+SoundCloud 的回顧是本文了解這個模式在大規模下如何出問題的主要依據。其中兩個問題適用於多數變體。
+
+第一是跨 BFF 重複。如果 BFF 後面直接就是只做 CRUD 的小型微服務，功能整合邏輯往往會落在 BFF 裡，重複好幾次，而且實作彼此分歧、不一致。SoundCloud 指出，對於只能在資料整合處套用的授權規則，這個問題尤其嚴重。Newman 的模式文章給了可行的規則：接受 BFF 之間的重複，等到同一件事要實作第三次時才建立抽象，抽成共享程式庫或新的下游服務。
+
+第二是自治的幻覺。SoundCloud 把自治列為 BFF 的主要優點，但 2021 年的回顧也說，用戶端開發者完全自治只是幻覺，因為 BFF 位於兩個世界的交會處。不論採用哪種變體，都應該把持續與下游團隊合作納入規劃。
+
+中國團隊的變體指出第三個問題：低估這一層的技術對撰寫者的要求。美團發現，Schema、RuntimeWiring 這類原生 GraphQL 概念會帶來與業務領域無關的學習成本，於是在上面加一層執行引擎把它們藏起來。網易雲音樂發現，大部分大前端工程師沒有伺服器端開發經驗，學 GraphQL 也要花一些時間，於是用低程式碼平台同時處理這兩件事。選擇 BFF 的技術時，先確認學習與維運成本由誰承擔、平台能不能吸收，再擴大這一層的規模。
 
 ## 業界採用現況
 
-先交代證據狀態：截至 2026 年 8 月，公開資料中查不到 BFF 採用率的量化調查，也查不到具名團隊公開撰寫的 BFF 退役或合併覆盤。因此本節對採用廣度只能做定性判斷，依據是三類間接證據。
+先交代證據狀態：2026 年 12 月搜尋時，沒有找到公開的 BFF 採用率量化調查。因此，本節只能根據四類間接證據做定性判斷。
 
-- **技術雷達的追蹤止於 2016 年。**ThoughtWorks 技術雷達對 BFF 的正式評級只有 2015 年 11 月與 2016 年 4 月兩期的 Trial，之後未再收錄。頁面的存檔聲明說近幾期出現過的條目很可能仍然適用，所以停止收錄不能直接讀成模式失效；紀錄能確定的是，此後十年雷達沒有再把它列為要追蹤的技術。
-- **需求被 meta-framework 吸收。**meta-framework（在 React 等 UI 函式庫之上提供路由與伺服器端能力的框架）已把 BFF 收編為內建能力。Next.js 官方指南直接以 Backend for Frontend 為題，把 Route Handlers（在前端專案內定義 HTTP 端點的機制）與 proxy 列為實作手段，同時自我設限：這些能力是 API 層，無法完整替代後端。Remix 官方指南把框架伺服器定位為 BFF 宿主，職責限定為服務前端 web app、連接它需要的資料庫與既有後端 API，並明言成熟應用不必把 Ruby、Elixir、PHP 後端遷移到伺服器端 JavaScript，直接把 Remix app 當 BFF 用。在這兩個框架上，團隊寫了 BFF 層，卻不會多出一個叫 BFF 的獨立服務，模式的使用量因此不會以服務數量的形式浮現在外界視野裡。
-- **GraphQL 是文件明載的替代路徑。**微軟 Azure 架構中心寫明：GraphQL 的查詢機制讓用戶端自行指定所需資料，可消除獨立 BFF 層的需求；已採用 GraphQL 且前端擁有專屬 resolver（負責取回特定欄位資料的函式）的組織，BFF 服務可能不再增加價值。Netflix 是這條路徑的具名案例：其 API 聚合層曾膨脹成工程師口中「新的單體」，團隊用 GraphQL federation（把多個子圖組合成單一查詢入口的機制）拆解這層的實作，同時對所有用戶端保留單一統一 API 的門面。兩位 Netflix API 工程師的 QCon 講稿全文沒有出現 BFF 一詞：面對同一個「用戶端與眾多微服務之間需要一層」的問題，Netflix 讓每個用戶端都打同一個聯邦化的圖，沒有為每種體驗各建一個服務。
-- **不採用的具名理由。**Marmelab 的 Zaninotto 列出模式不划算的情境：單一前端的應用、以 CRUD 為主的應用、小團隊；後端 API 已支援選欄位與內嵌關聯資料時，BFF 的效益有限。微軟的適用性判準同向：各介面對後端發出相同或相似請求時、只有單一介面與後端互動時，此模式可能不適用。這些條件從反面重述了 Decision Map 第一列：單一介面、聚合需求不顯著的產品，本來就在模式作者劃定的適用界線之外。
+- **技術雷達最後一次收錄是 2016 年**：ThoughtWorks 在 2015 年 11 月與 2016 年 4 月把 BFF 評為 Trial。頁面的存檔聲明說，最近幾期出現過的條目很可能仍然適用；更早的條目則可能已不再適用，今天的評估也可能不同。2016 年的條目屬於後者，所以無法用來證明這個模式現在的地位是高是低。
+- **Meta-framework 把這項能力內建進來**：Next.js 的文件說明如何用 Route Handlers 與 proxy 支援「Backend for Frontend」模式，同時註明限制：這些能力作為 API 層使用，無法完整取代後端。Remix v2 的指南把框架伺服器描述成 BFF，負責把 web 應用連到它需要的服務；指南也說，成熟的應用沒有理由只為了 Remix 的好處，就把 Ruby、Elixir、PHP 後端搬過來。Remix v2 現已終止維護，並指明 React Router v7 是直接後繼者；React Router 的 framework mode 保留了在伺服器端執行的 `loader` 函式。在這些框架上，團隊可以寫出 BFF 層，卻不必另外部署一個叫 BFF 的服務，所以只計算 BFF 服務的數量會漏掉它們。
+- **有具名團隊從 BFF 轉向聯邦化的圖**：Toast 在 2025 年的工程文章中說，它的每個單頁應用原本都有自己的 BFF。前端團隊得在 GraphQL schema 裡重複定義 REST 的領域模型，每個團隊多一個服務要維護，有些 BFF 也沒有跟上領域服務的變化。Toast 後來轉向 GraphQL federation，撰文時餐廳管理後台背後約有 60 個 subgraph。提供 federation 產品的 Apollo 也用類似的說法摘要兩位 Walmart 工程師的演講：從 BFF 架構轉向聯邦化的圖，讓 Walmart 避免資料重複，整個電商技術堆疊也已切換到新平台。Netflix 在 2020 年的 QCon 演講則是從不同的起點走到同一個方向：它的 API gateway 變成「新的單體」，圖大到沒有任何一個人能理解全貌，federation 於是拆開實作，同時保留單一的統一 API。這項工作從內部的 Netflix Studio 應用開始，當時消費者端應用還在試驗階段。這場演講不能證明 Netflix 不用 BFF；Zaninotto 的文章就把 Netflix 列為知名的 BFF 使用者。
+- **具名的不採用理由**：Zaninotto 認為，對單一前端的應用、簡單的 CRUD 應用、小團隊來說，這個模式是大材小用；後端 API 已經支援選取與內嵌關聯資料時，效益可能也很有限。微軟指出，各介面對後端發出相同或相似的請求，或只有一個介面與後端互動時，這個模式可能不適合。Newman 為純 web 應用劃出的界線也指向同一個方向。
 
-三類證據合起來的定性結論：BFF 作為獨立部署的服務，公開具名實踐集中在多端、下游微服務眾多的大型組織，即本文的 SoundCloud、美團、網易雲音樂、閒魚這種形態；在其他形態的產品裡，這個需求或者不成立（單一介面），或者被 meta-framework 的伺服器端路由與 GraphQL 吸收成內建能力。採用率沒有量化數據可引，「業界普遍採用」與「業界已拋棄」兩種說法都缺乏依據。
+定性結論：本文中獨立部署 BFF 的案例，都來自下游服務多、用戶端多，或前端團隊多的組織。只有單一介面時，這個需求可能不存在；需求存在時，也可以由 meta-framework 的伺服器端路由或聯邦化的圖來滿足。本文沒有找到採用率的量化數據，因此既無法支持「業界已普遍採用 BFF」，也無法支持「業界已放棄 BFF」。
 
-## Related Topics
+## 延伸閱讀
 
-- [前端的 Domain-Driven Design](/zh-tw/frontend-ddd)
-- [Server-Driven UI](/zh-tw/server-driven-ui)
+- [微前端架構](/zh-tw/508)
+- [伺服器狀態與資料同步](/zh-tw/604)
 
-## References
+## 參考資料
 
 - Phil Calçado, "The Back-end for Front-end Pattern (BFF)," philcalcado.com (2015). https://philcalcado.com/2015/09/18/the_back_end_for_front_end_pattern_bff.html
 - SoundCloud, "Service Architecture at SoundCloud — Part 1: Backends for Frontends," SoundCloud Backstage Blog (2021). https://developers.soundcloud.com/blog/service-architecture-1/
 - 美團技術團隊, "GraphQL及元數據驅動架構在後端BFF中的實踐," 美團技術博客 (2021). https://tech.meituan.com/2021/05/06/BFF-GraphQL.html
-- 網易雲音樂技術團隊, "基於 GraphQL 的雲音樂 BFF 建設實踐," SegmentFault (2023). https://segmentfault.com/a/1190000043184277
-- 閒魚技術, "閒魚架構如何一招提效30%？Flutter+Serverless 研發實踐公開," 阿里雲開發者社區 (2020). https://developer.aliyun.com/article/740787
-- 閒魚技術, "高效研發——閒魚在數據聚合上的探索與實踐," CSDN (2018). https://blog.csdn.net/weixin_38912070/article/details/93857103
-- Sam Newman, "Backends For Frontends," samnewman.io. https://samnewman.io/patterns/architectural/bff/
+- 網易雲音樂技術團隊, "基於 GraphQL 的雲音樂 BFF 建設實踐," SegmentFault (2022). https://segmentfault.com/a/1190000043184277
+- 閒魚技術, "閒魚架構如何一招提效30%？Flutter+Serverless 研發實踐公開," 阿里雲開發者社區 (2019). https://developer.aliyun.com/article/740787
+- Sam Newman, "Backends For Frontends," samnewman.io (2015). https://samnewman.io/patterns/architectural/bff/
 - Microsoft Azure Architecture Center, "Backends for Frontends Pattern" (2025). https://learn.microsoft.com/en-us/azure/architecture/patterns/backends-for-frontends
 - François Zaninotto, "Do you need a Backend For Frontend?," Marmelab blog (2025). https://marmelab.com/blog/2025/10/01/do-you-need-a-backend-for-frontend.html
+- Ruben Cagnie, "Navigating the GraphQL Evolution at Toast: From BFFs to Federation," Toast Technology (2025). https://technology.toasttab.com/entry/navigating-the-graphql-evolution-at-toast-from-bffs-to-federation/
+- Apollo, "Walmart's GraphQL Journey," GraphQL Summit 2022 tutorial. https://www.apollographql.com/tutorials/summit-2022/07-walmart-and-graphql
 - ThoughtWorks Technology Radar, "BFF - Backend for Frontends." https://www.thoughtworks.com/radar/techniques/bff-backend-for-frontends
 - Next.js Docs, "How to use Next.js as a backend for your frontend." https://nextjs.org/docs/app/guides/backend-for-frontend
-- Remix Docs, "Backend For Your Frontend." https://remix.run/docs/en/main/guides/bff
+- Remix v2 Docs (end-of-life), "Backend For Your Frontend." https://v2.remix.run/docs/guides/bff/
+- React Router Docs, "Data Loading" (Framework Mode). https://reactrouter.com/start/framework/data-loading
 - Jennifer Shin and Stephen Spalding, "How Netflix Scales its API with GraphQL Federation," QCon Plus talk, InfoQ (2020). https://www.infoq.com/presentations/netflix-api-graphql-federation/
