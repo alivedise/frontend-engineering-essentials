@@ -156,6 +156,7 @@ title: FEE list
 - [1008.Cognitive Accessibility](1008)
 - [1009.Motion & Animation Accessibility](1009)
 - [1010.Accessibility & Internationalization Intersection](1010)
+- [1011.Accessible Name Computation — How the AccName Algorithm Resolves Labels](1011)
 - [1100.Testing Strategies Overview](1100)
 - [1101.Unit Testing with Vitest & Jest](1101)
 - [1102.Component Testing with Testing Library](1102)
